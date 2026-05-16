@@ -1,0 +1,720 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Driving Simulation</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { overflow: hidden; background: #000; }
+canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+let W, H;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+const roadY = () => H * 0.68;
+const groundY = () => H * 0.62;
+
+let scrollX = 0;
+const speed = 1.8;
+
+/* --- Seeded random for repeatable scenery --- */
+function seededRandom(seed) {
+  let s = seed;
+  return function() {
+    s = (s * 16807 + 0) % 2147483647;
+    return (s - 1) / 2147483646;
+  };
+}
+
+/* --- Scenery generation --- */
+const scenerySeed = 42;
+const rng = seededRandom(scenerySeed);
+const sceneryItems = [];
+const sceneryLength = 6000;
+
+for (let i = 0; i < 80; i++) {
+  const x = rng() * sceneryLength;
+  const layer = Math.floor(rng() * 4);
+  const type = rng();
+  let item = { x, layer, type };
+
+  if (layer === 0) {
+    item.kind = 'hill';
+    item.w = 200 + rng() * 400;
+    item.h = 40 + rng() * 80;
+  } else if (layer === 1) {
+    item.kind = 'mountain';
+    item.w = 300 + rng() * 500;
+    item.h = 80 + rng() * 150;
+  } else if (layer === 2) {
+    if (type < 0.5) {
+      item.kind = 'tree';
+      item.treeH = 50 + rng() * 80;
+      item.treeW = 20 + rng() * 30;
+      item.treeType = rng() < 0.5 ? 'round' : 'pine';
+    } else {
+      item.kind = 'pole';
+      item.poleH = 60 + rng() * 40;
+    }
+  } else {
+    if (type < 0.4) {
+      item.kind = 'bush';
+      item.bushW = 20 + rng() * 40;
+      item.bushH = 10 + rng() * 20;
+    } else if (type < 0.7) {
+      item.kind = 'rock';
+      item.rockW = 8 + rng() * 15;
+      item.rockH = 6 + rng() * 10;
+    } else {
+      item.kind = 'grass';
+      item.grassH = 5 + rng() * 12;
+    }
+  }
+  sceneryItems.push(item);
+}
+sceneryItems.sort((a, b) => a.layer - b.layer);
+
+/* --- Clouds --- */
+const clouds = [];
+for (let i = 0; i < 12; i++) {
+  clouds.push({
+    x: rng() * sceneryLength,
+    y: 30 + rng() * H * 0.25,
+    w: 80 + rng() * 160,
+    h: 25 + rng() * 40,
+    speed: 0.1 + rng() * 0.15,
+    opacity: 0.3 + rng() * 0.4
+  });
+}
+
+/* --- Stars (for dusk) --- */
+const stars = [];
+for (let i = 0; i < 60; i++) {
+  stars.push({
+    x: rng() * W,
+    y: rng() * H * 0.4,
+    r: 0.5 + rng() * 1.5,
+    twinkle: rng() * Math.PI * 2
+  });
+}
+
+/* --- Car parameters --- */
+const carX = () => W * 0.35;
+const carWheelY = () => roadY() + 12;
+const wheelR = 18;
+let wheelAngle = 0;
+let suspensionOffset = 0;
+let suspensionVel = 0;
+let roadBumps = [];
+
+/* Generate road bumps for suspension */
+const bumpRng = seededRandom(99);
+for (let i = 0; i < 30; i++) {
+  roadBumps.push({ x: bumpRng() * sceneryLength * 0.5, intensity: 0.5 + bumpRng() * 1.5 });
+}
+
+/* --- Drawing functions --- */
+
+function drawSky() {
+  const grad = ctx.createLinearGradient(0, 0, 0, H * 0.7);
+  grad.addColorStop(0, '#0a0a2e');
+  grad.addColorStop(0.3, '#1a1a4e');
+  grad.addColorStop(0.5, '#2d1b69');
+  grad.addColorStop(0.7, '#6b2fa0');
+  grad.addColorStop(0.85, '#c44e38');
+  grad.addColorStop(0.95, '#e8853d');
+  grad.addColorStop(1, '#f4a83d');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawStars(t) {
+  for (const s of stars) {
+    const alpha = 0.3 + 0.5 * Math.sin(t * 0.002 + s.twinkle);
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,255,240,${alpha})`;
+    ctx.fill();
+  }
+}
+
+function drawSun() {
+  const sx = W * 0.75;
+  const sy = H * 0.58;
+  const sr = 45;
+
+  const glow = ctx.createRadialGradient(sx, sy, sr * 0.3, sx, sy, sr * 5);
+  glow.addColorStop(0, 'rgba(255,200,80,0.6)');
+  glow.addColorStop(0.3, 'rgba(255,150,50,0.2)');
+  glow.addColorStop(1, 'rgba(255,100,30,0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.beginPath();
+  ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+  const sunGrad = ctx.createRadialGradient(sx, sy, 0, sx, sy, sr);
+  sunGrad.addColorStop(0, '#fff8e0');
+  sunGrad.addColorStop(0.5, '#ffcc44');
+  sunGrad.addColorStop(1, '#ff8833');
+  ctx.fillStyle = sunGrad;
+  ctx.fill();
+}
+
+function drawClouds(t) {
+  for (const c of clouds) {
+    const cx = ((c.x - scrollX * c.speed) % (sceneryLength + c.w * 2)) - c.w;
+    ctx.save();
+    ctx.globalAlpha = c.opacity;
+    ctx.fillStyle = '#d4a0a0';
+    ctx.beginPath();
+    ctx.ellipse(cx, c.y, c.w * 0.5, c.h * 0.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(cx - c.w * 0.25, c.y + 5, c.w * 0.35, c.h * 0.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(cx + c.w * 0.25, c.y + 3, c.w * 0.3, c.h * 0.35, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawMountains() {
+  const baseY = groundY();
+  for (const item of sceneryItems) {
+    if (item.kind !== 'mountain') continue;
+    const parallax = 0.08;
+    const ix = ((item.x - scrollX * parallax) % sceneryLength + sceneryLength) % sceneryLength;
+    const scaledW = item.w * (W / 1200);
+    const scaledH = item.h * (H / 800);
+
+    ctx.beginPath();
+    ctx.moveTo(ix - scaledW * 0.5, baseY);
+    ctx.quadraticCurveTo(ix - scaledW * 0.15, baseY - scaledH * 0.8, ix, baseY - scaledH);
+    ctx.quadraticCurveTo(ix + scaledW * 0.15, baseY - scaledH * 0.7, ix + scaledW * 0.5, baseY);
+    ctx.closePath();
+
+    const grad = ctx.createLinearGradient(ix, baseY - scaledH, ix, baseY);
+    grad.addColorStop(0, '#2a1540');
+    grad.addColorStop(0.5, '#1e1030');
+    grad.addColorStop(1, '#150d25');
+    ctx.fillStyle = grad;
+    ctx.fill();
+  }
+}
+
+function drawHills() {
+  const baseY = groundY();
+  for (const item of sceneryItems) {
+    if (item.kind !== 'hill') continue;
+    const parallax = 0.2;
+    const ix = ((item.x - scrollX * parallax) % sceneryLength + sceneryLength) % sceneryLength;
+    const scaledW = item.w * (W / 1200);
+    const scaledH = item.h * (H / 800);
+
+    ctx.beginPath();
+    ctx.moveTo(ix - scaledW * 0.6, baseY + 10);
+    ctx.quadraticCurveTo(ix, baseY - scaledH + 10, ix + scaledW * 0.6, baseY + 10);
+    ctx.closePath();
+
+    const grad = ctx.createLinearGradient(ix, baseY - scaledH, ix, baseY);
+    grad.addColorStop(0, '#1a3a2a');
+    grad.addColorStop(1, '#0f2018');
+    ctx.fillStyle = grad;
+    ctx.fill();
+  }
+}
+
+function drawTrees() {
+  const baseY = groundY() + 5;
+  for (const item of sceneryItems) {
+    if (item.kind !== 'tree') continue;
+    const parallax = 0.5;
+    const ix = ((item.x - scrollX * parallax) % sceneryLength + sceneryLength) % sceneryLength;
+    const sh = item.treeH * (H / 800);
+    const sw = item.treeW * (W / 1200);
+
+    /* trunk */
+    ctx.fillStyle = '#2a1a0a';
+    ctx.fillRect(ix - sw * 0.1, baseY - sh * 0.6, sw * 0.2, sh * 0.6);
+
+    if (item.treeType === 'pine') {
+      ctx.beginPath();
+      ctx.moveTo(ix, baseY - sh);
+      ctx.lineTo(ix - sw * 0.6, baseY - sh * 0.3);
+      ctx.lineTo(ix + sw * 0.6, baseY - sh * 0.3);
+      ctx.closePath();
+      ctx.fillStyle = '#0a2a15';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(ix, baseY - sh * 0.85);
+      ctx.lineTo(ix - sw * 0.7, baseY - sh * 0.15);
+      ctx.lineTo(ix + sw * 0.7, baseY - sh * 0.15);
+      ctx.closePath();
+      ctx.fillStyle = '#0d3020';
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.ellipse(ix, baseY - sh * 0.75, sw * 0.7, sh * 0.4, 0, 0, Math.PI * 2);
+      ctx.fillStyle = '#0d2e18';
+      ctx.fill();
+    }
+  }
+}
+
+function drawPoles() {
+  const baseY = groundY() + 5;
+  for (const item of sceneryItems) {
+    if (item.kind !== 'pole') continue;
+    const parallax = 0.5;
+    const ix = ((item.x - scrollX * parallax) % sceneryLength + sceneryLength) % sceneryLength;
+    const ph = item.poleH * (H / 800);
+
+    ctx.strokeStyle = '#4a4a4a';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(ix, baseY);
+    ctx.lineTo(ix, baseY - ph);
+    ctx.stroke();
+
+    /* crossbar */
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(ix - 12, baseY - ph + 8);
+    ctx.lineTo(ix + 12, baseY - ph + 8);
+    ctx.stroke();
+
+    /* insulator */
+    ctx.fillStyle = '#666';
+    ctx.fillRect(ix - 2, baseY - ph + 4, 4, 6);
+
+    /* wire hint */
+    ctx.strokeStyle = 'rgba(80,80,80,0.3)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(ix, baseY - ph + 4);
+    ctx.quadraticCurveTo(ix + 60, baseY - ph - 5, ix + 120, baseY - ph + 4);
+    ctx.stroke();
+  }
+}
+
+function drawGround() {
+  const gY = groundY();
+  const rY = roadY();
+
+  /* grass area */
+  const grassGrad = ctx.createLinearGradient(0, gY, 0, rY);
+  grassGrad.addColorStop(0, '#1a3a1a');
+  grassGrad.addColorStop(1, '#152a15');
+  ctx.fillStyle = grassGrad;
+  ctx.fillRect(0, gY, W, rY - gY);
+
+  /* road */
+  const roadGrad = ctx.createLinearGradient(0, rY, 0, rY + 50);
+  roadGrad.addColorStop(0, '#3a3a3a');
+  roadGrad.addColorStop(0.3, '#2e2e2e');
+  roadGrad.addColorStop(1, '#252525');
+  ctx.fillStyle = roadGrad;
+  ctx.fillRect(0, rY, W, 55);
+
+  /* road edge lines */
+  ctx.strokeStyle = '#aaa';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, rY + 1);
+  ctx.lineTo(W, rY + 1);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(0, rY + 52);
+  ctx.lineTo(W, rY + 52);
+  ctx.stroke();
+
+  /* dashed center line */
+  ctx.strokeStyle = '#ddd';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([30, 25]);
+  ctx.lineDashOffset = scrollX * 1.2;
+  ctx.beginPath();
+  ctx.moveTo(0, rY + 27);
+  ctx.lineTo(W, rY + 27);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  /* below road */
+  ctx.fillStyle = '#1a1a1a';
+  ctx.fillRect(0, rY + 55, W, H - rY - 55);
+}
+
+function drawNearScenery() {
+  const baseY = groundY() + 5;
+  const rY = roadY();
+
+  for (const item of sceneryItems) {
+    const parallax = 0.85;
+    const ix = ((item.x - scrollX * parallax) % sceneryLength + sceneryLength) % sceneryLength;
+
+    if (item.kind === 'bush') {
+      const bw = item.bushW * (W / 1200);
+      const bh = item.bushH * (H / 800);
+      ctx.beginPath();
+      ctx.ellipse(ix, baseY - bh * 0.3, bw * 0.5, bh * 0.5, 0, 0, Math.PI * 2);
+      ctx.fillStyle = '#1a3520';
+      ctx.fill();
+    } else if (item.kind === 'rock') {
+      const rw = item.rockW * (W / 1200);
+      const rh = item.rockH * (H / 800);
+      ctx.beginPath();
+      ctx.ellipse(ix, baseY - rh * 0.2, rw * 0.5, rh * 0.5, 0, Math.PI, 0);
+      ctx.fillStyle = '#3a3a3a';
+      ctx.fill();
+    } else if (item.kind === 'grass') {
+      const gh = item.grassH * (H / 800);
+      ctx.strokeStyle = '#2a4a2a';
+      ctx.lineWidth = 1;
+      for (let g = -3; g <= 3; g++) {
+        ctx.beginPath();
+        ctx.moveTo(ix + g * 2, baseY);
+        ctx.quadraticCurveTo(ix + g * 3, baseY - gh * 0.6, ix + g * 4, baseY - gh);
+        ctx.stroke();
+      }
+    }
+  }
+}
+
+function drawWheel(cx, cy, angle) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(angle);
+
+  /* tire */
+  ctx.beginPath();
+  ctx.arc(0, 0, wheelR, 0, Math.PI * 2);
+  ctx.fillStyle = '#1a1a1a';
+  ctx.fill();
+  ctx.strokeStyle = '#333';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  /* tread marks */
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * (wheelR - 3), Math.sin(a) * (wheelR - 3));
+    ctx.lineTo(Math.cos(a) * wheelR, Math.sin(a) * wheelR);
+    ctx.strokeStyle = '#2a2a2a';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  /* rim */
+  ctx.beginPath();
+  ctx.arc(0, 0, wheelR * 0.55, 0, Math.PI * 2);
+  ctx.fillStyle = '#888';
+  ctx.fill();
+  ctx.strokeStyle = '#666';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  /* spokes */
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(a) * wheelR * 0.5, Math.sin(a) * wheelR * 0.5);
+    ctx.strokeStyle = '#999';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+  }
+
+  /* hub */
+  ctx.beginPath();
+  ctx.arc(0, 0, 4, 0, Math.PI * 2);
+  ctx.fillStyle = '#aaa';
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawCar(t) {
+  const cx = carX();
+  const rY = roadY();
+  const wY = rY + 12;
+  const bodyOff = suspensionOffset;
+
+  /* Suspension physics */
+  const bumpPeriod = 200;
+  const currentBumpX = scrollX * 1.2;
+  for (const bump of roadBumps) {
+    const dx = ((currentBumpX - bump.x) % (sceneryLength * 0.5) + sceneryLength * 0.5) % (sceneryLength * 0.5);
+    if (dx < 30) {
+      suspensionVel += bump.intensity * 0.08 * (1 - dx / 30);
+    }
+  }
+  suspensionVel += -suspensionOffset * 0.15;
+  suspensionVel *= 0.85;
+  suspensionOffset += suspensionVel;
+
+  /* Subtle continuous bob */
+  const bob = Math.sin(t * 0.003) * 1.2;
+  const totalBodyOff = bodyOff + bob;
+
+  ctx.save();
+  ctx.translate(cx, wY + totalBodyOff);
+
+  /* Shadow under car */
+  ctx.beginPath();
+  ctx.ellipse(0, 3, 85, 8, 0, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fill();
+
+  /* Car body - sedan shape */
+  const bodyGrad = ctx.createLinearGradient(-70, -55, -70, -15);
+  bodyGrad.addColorStop(0, '#c0392b');
+  bodyGrad.addColorStop(0.3, '#a93226');
+  bodyGrad.addColorStop(0.7, '#922b21');
+  bodyGrad.addColorStop(1, '#7b241c');
+
+  /* Main body */
+  ctx.beginPath();
+  ctx.moveTo(-75, -20);
+  ctx.lineTo(-75, -35);
+  ctx.lineTo(-60, -35);
+  ctx.lineTo(-45, -52);
+  ctx.lineTo(-15, -55);
+  ctx.lineTo(25, -55);
+  ctx.lineTo(45, -48);
+  ctx.lineTo(55, -35);
+  ctx.lineTo(72, -35);
+  ctx.lineTo(78, -28);
+  ctx.lineTo(78, -18);
+  ctx.lineTo(72, -15);
+  ctx.lineTo(-72, -15);
+  ctx.closePath();
+  ctx.fillStyle = bodyGrad;
+  ctx.fill();
+  ctx.strokeStyle = '#6b1c16';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  /* Roof highlight */
+  ctx.beginPath();
+  ctx.moveTo(-43, -52);
+  ctx.lineTo(-15, -55);
+  ctx.lineTo(25, -55);
+  ctx.lineTo(43, -48);
+  ctx.lineTo(35, -46);
+  ctx.lineTo(-5, -53);
+  ctx.lineTo(-35, -50);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.fill();
+
+  /* Windows */
+  const winGrad = ctx.createLinearGradient(-40, -53, -40, -36);
+  winGrad.addColorStop(0, '#4a90d9');
+  winGrad.addColorStop(0.5, '#3a7bc8');
+  winGrad.addColorStop(1, '#2a5a9a');
+
+  /* Rear window */
+  ctx.beginPath();
+  ctx.moveTo(-42, -51);
+  ctx.lineTo(-20, -54);
+  ctx.lineTo(-18, -36);
+  ctx.lineTo(-40, -36);
+  ctx.closePath();
+  ctx.fillStyle = winGrad;
+  ctx.fill();
+
+  /* Front window */
+  ctx.beginPath();
+  ctx.moveTo(-16, -54);
+  ctx.lineTo(22, -54);
+  ctx.lineTo(42, -47);
+  ctx.lineTo(42, -36);
+  ctx.lineTo(-16, -36);
+  ctx.closePath();
+  ctx.fillStyle = winGrad;
+  ctx.fill();
+
+  /* Window divider (B-pillar) */
+  ctx.fillStyle = '#7b241c';
+  ctx.fillRect(-18, -54, 3, 20);
+
+  /* Window glare */
+  ctx.beginPath();
+  ctx.moveTo(-38, -50);
+  ctx.lineTo(-28, -50);
+  ctx.lineTo(-26, -38);
+  ctx.lineTo(-36, -38);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(255,255,255,0.15)';
+  ctx.fill();
+
+  /* Headlight */
+  ctx.beginPath();
+  ctx.ellipse(76, -28, 5, 4, 0, 0, Math.PI * 2);
+  const hlGrad = ctx.createRadialGradient(76, -28, 0, 76, -28, 5);
+  hlGrad.addColorStop(0, '#fffde0');
+  hlGrad.addColorStop(1, '#ffcc00');
+  ctx.fillStyle = hlGrad;
+  ctx.fill();
+
+  /* Headlight beam */
+  ctx.beginPath();
+  ctx.moveTo(80, -30);
+  ctx.lineTo(180, -45);
+  ctx.lineTo(180, -10);
+  ctx.lineTo(80, -26);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(255,240,150,0.04)';
+  ctx.fill();
+
+  /* Taillight */
+  ctx.beginPath();
+  ctx.ellipse(-73, -28, 4, 5, 0, 0, Math.PI * 2);
+  ctx.fillStyle = '#ff3333';
+  ctx.fill();
+
+  /* Tail light glow */
+  const tailGlow = ctx.createRadialGradient(-73, -28, 0, -73, -28, 20);
+  tailGlow.addColorStop(0, 'rgba(255,50,50,0.15)');
+  tailGlow.addColorStop(1, 'rgba(255,50,50,0)');
+  ctx.fillStyle = tailGlow;
+  ctx.fillRect(-93, -48, 40, 40);
+
+  /* Bumper front */
+  ctx.fillStyle = '#555';
+  ctx.fillRect(70, -18, 10, 6);
+
+  /* Bumper rear */
+  ctx.fillStyle = '#555';
+  ctx.fillRect(-80, -18, 10, 6);
+
+  /* Side mirror */
+  ctx.fillStyle = '#7b241c';
+  ctx.fillRect(44, -44, 8, 5);
+  ctx.fillStyle = '#4a90d9';
+  ctx.fillRect(50, -43, 3, 4);
+
+  /* Door line */
+  ctx.strokeStyle = '#6b1c16';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(-16, -35);
+  ctx.lineTo(-16, -16);
+  ctx.stroke();
+
+  /* Door handle */
+  ctx.fillStyle = '#888';
+  ctx.fillRect(-8, -30, 8, 2);
+
+  /* Wheel arches */
+  ctx.beginPath();
+  ctx.arc(-45, -15, 22, Math.PI, 0);
+  ctx.fillStyle = '#1a1a1a';
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.arc(45, -15, 22, Math.PI, 0);
+  ctx.fillStyle = '#1a1a1a';
+  ctx.fill();
+
+  /* Exhaust */
+  ctx.fillStyle = '#666';
+  ctx.beginPath();
+  ctx.ellipse(-78, -14, 4, 3, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  /* Exhaust smoke */
+  for (let i = 0; i < 5; i++) {
+    const sx = -82 - i * 15 - Math.sin(t * 0.005 + i) * 5;
+    const sy = -14 - i * 6 + Math.sin(t * 0.003 + i * 0.7) * 3;
+    const sr = 3 + i * 3;
+    ctx.beginPath();
+    ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(180,180,180,${0.08 - i * 0.015})`;
+    ctx.fill();
+  }
+
+  ctx.restore();
+
+  /* Wheels (drawn separately to stay on road) */
+  wheelAngle += speed * 0.08;
+
+  /* Rear wheel */
+  drawWheel(cx - 45, wY, wheelAngle);
+  /* Front wheel */
+  drawWheel(cx + 45, wY, wheelAngle);
+}
+
+function drawLightingOverlay() {
+  /* Warm sunset overlay from right */
+  const overlay = ctx.createRadialGradient(W * 0.75, H * 0.58, 50, W * 0.5, H * 0.5, W * 0.8);
+  overlay.addColorStop(0, 'rgba(255,180,80,0.08)');
+  overlay.addColorStop(0.5, 'rgba(200,100,50,0.03)');
+  overlay.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = overlay;
+  ctx.fillRect(0, 0, W, H);
+
+  /* Vignette */
+  const vig = ctx.createRadialGradient(W / 2, H / 2, W * 0.25, W / 2, H / 2, W * 0.75);
+  vig.addColorStop(0, 'rgba(0,0,0,0)');
+  vig.addColorStop(1, 'rgba(0,0,0,0.4)');
+  ctx.fillStyle = vig;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawRoadReflection(t) {
+  const rY = roadY();
+  /* Wet road reflection of sunset */
+  const reflGrad = ctx.createLinearGradient(0, rY, 0, rY + 55);
+  reflGrad.addColorStop(0, 'rgba(200,120,50,0.06)');
+  reflGrad.addColorStop(1, 'rgba(200,120,50,0)');
+  ctx.fillStyle = reflGrad;
+  ctx.fillRect(0, rY, W, 55);
+}
+
+/* --- Main loop --- */
+let lastTime = 0;
+function animate(time) {
+  const dt = time - lastTime;
+  lastTime = time;
+
+  scrollX += speed;
+
+  ctx.clearRect(0, 0, W, H);
+
+  drawSky();
+  drawStars(time);
+  drawSun();
+  drawClouds(time);
+  drawMountains();
+  drawHills();
+  drawTrees();
+  drawPoles();
+  drawGround();
+  drawRoadReflection(time);
+  drawNearScenery();
+  drawCar(time);
+  drawLightingOverlay();
+
+  requestAnimationFrame(animate);
+}
+
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
